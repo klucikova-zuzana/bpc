@@ -47,6 +47,16 @@ const EXTRACT = `<?xml version='1.0' encoding='UTF-8'?>
 <ns6:VOLLZ><ns6:VNR>003</ns6:VNR><ns6:VOLLZUGSDATUM>2023-01-03</ns6:VOLLZUGSDATUM></ns6:VOLLZ>
 </ns6:AUSZUG_V2_RESPONSE></SOAP-ENV:Body></SOAP-ENV:Envelope>`;
 
+// A real answer for a deleted company (FN 175144s, deleted 2019-12-05), shortened to
+// the namespaces it uses. Register data about companies is public.
+const DELETED_EXTRACT = `<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/"><SOAP-ENV:Header/><SOAP-ENV:Body>
+<ns6:AUSZUG_V2_RESPONSE xmlns:ns6="ns://firmenbuch.justiz.gv.at/Abfrage/v2/AuszugResponse" ns6:ABFRAGEZEITPUNKT="2026-11-30T17:22:59.274+01:00" ns6:FNR="175144 s" ns6:PRUEFSUMME="A2F43DEF30A6EF9D5316DD84F0E53E9D" ns6:STICHTAG="2026-11-30" ns6:UMFANG="Kurzinformation">
+<ns6:FIRMA><ns6:FI_DKZ02 ns6:AUFRECHT="true" ns6:MIT_FIRMA_GELOESCHT_DURCH_VNR="025" ns6:VNR="025"><ns6:BEZEICHNUNG>DAILY SERVICE Tiefkühllogistik</ns6:BEZEICHNUNG><ns6:BEZEICHNUNG>Gesellschaft m.b.H. &amp; Co.KG</ns6:BEZEICHNUNG></ns6:FI_DKZ02>
+<ns6:FI_DKZ06 ns6:AUFRECHT="true" ns6:MIT_FIRMA_GELOESCHT_DURCH_VNR="025" ns6:VNR="025"><ns6:ORTNR><ns6:CODE>41003</ns6:CODE><ns6:TEXT>Asten</ns6:TEXT></ns6:ORTNR><ns6:SITZ>Asten</ns6:SITZ></ns6:FI_DKZ06></ns6:FIRMA>
+<ns6:VOLLZ><ns6:VNR>001</ns6:VNR><ns6:VOLLZUGSDATUM>1998-11-19</ns6:VOLLZUGSDATUM><ns6:HG><ns6:CODE>499</ns6:CODE><ns6:TEXT>Landesgericht Steyr</ns6:TEXT></ns6:HG><ns6:AZ>499 021 Fr 2025/98 s</ns6:AZ><ns6:ANTRAGSTEXT>Antrag auf Neueintragung einer Firma eingelangt am 30.09.1998</ns6:ANTRAGSTEXT><ns6:EINGELANGTAM>1998-09-30</ns6:EINGELANGTAM></ns6:VOLLZ>
+<ns6:VOLLZ><ns6:VNR>025</ns6:VNR><ns6:VOLLZUGSDATUM>2019-12-05</ns6:VOLLZUGSDATUM><ns6:HG><ns6:CODE>499</ns6:CODE><ns6:TEXT>Landesgericht Steyr</ns6:TEXT></ns6:HG><ns6:AZ>499 021 Fr 4282/19 m</ns6:AZ><ns6:ANTRAGSTEXT>Antrag auf Löschung infolge Vermögensübernahme § 142 UGB</ns6:ANTRAGSTEXT><ns6:ANTRAGSTEXT>eingelangt am 03.12.2019</ns6:ANTRAGSTEXT><ns6:EINGELANGTAM>2019-12-03</ns6:EINGELANGTAM></ns6:VOLLZ>
+</ns6:AUSZUG_V2_RESPONSE></SOAP-ENV:Body></SOAP-ENV:Envelope>`;
+
 const EMPTY_EXTRACT = `<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/"><SOAP-ENV:Body>
 <ns6:AUSZUG_V2_RESPONSE xmlns:ns6="ns://firmenbuch.justiz.gv.at/Abfrage/v2/AuszugResponse" ns6:FNR="999999 z" ns6:STICHTAG="2026-11-30"/>
 </SOAP-ENV:Body></SOAP-ENV:Envelope>`;
@@ -133,6 +143,7 @@ test('after a not-exact search only the company with the same full name is used'
 test('the extract gives name, address, legal form, current managers and owners, and data age', () => {
   const company = parseExtract(EXTRACT);
   assert.deepEqual(company, {
+    registration: { status: 'REGISTERED' },
     fn: '123456d',
     name: 'Muster Bau & Söhne GmbH',
     address: 'Rathausplatz 7, 3100 St. Pölten',
@@ -146,6 +157,28 @@ test('the extract gives name, address, legal form, current managers and owners, 
     dataAge: { queriedAt: '2026-11-30T13:00:01.123+01:00', stichtag: '2026-11-30', lastRegisterEntry: '2025-03-12' },
   });
   assert.doesNotMatch(JSON.stringify(company), /19850615/, 'birth dates are not kept');
+});
+
+test('a deleted company is INVALID with registration status DELETED, date and reason', async () => {
+  const company = parseExtract(DELETED_EXTRACT);
+  assert.deepEqual(company.registration, {
+    status: 'DELETED',
+    deletedOn: '2019-12-05',
+    reason: 'Antrag auf Löschung infolge Vermögensübernahme § 142 UGB eingelangt am 03.12.2019',
+  });
+  assert.equal(company.name, 'DAILY SERVICE Tiefkühllogistik Gesellschaft m.b.H. & Co.KG');
+
+  const result = await createFirmenbuchAdapter(env, fakeFirmenbuch({ body: DELETED_EXTRACT })).check({ fn: '175144s' });
+  assert.equal(result.state, 'INVALID');
+  assert.equal(result.details.reason, 'Company was deleted from the Firmenbuch on 2019-12-05');
+  assert.equal(result.details.registration.status, 'DELETED');
+});
+
+test('a known FN of an active company is VALID with registration status REGISTERED', async () => {
+  const result = await createFirmenbuchAdapter(env, fakeFirmenbuch({ body: EXTRACT })).check({ fn: '123456d' });
+  assert.equal(result.state, 'VALID');
+  assert.deepEqual(result.details.registration, { status: 'REGISTERED' });
+  assert.equal(result.details.reason, undefined);
 });
 
 test('a known FN is VALID; the API key goes in the X-API-KEY header', async () => {

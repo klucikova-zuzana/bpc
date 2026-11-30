@@ -4,7 +4,10 @@
 // - With an FN: AUSZUG_V2 (Kurzinformation) for that FN.
 // - Without an FN: the company name that VIES returned is searched (SUCHEFIRMA, exact),
 //   and its FN is used only if exactly one active company matches (customer reply 29 Oct 2026).
-// - Known FN -> VALID with name, address, legal form, managers, owners and data age (CR-06).
+// - Known FN -> VALID with registration status REGISTERED, name, address, legal form,
+//   managers, owners and data age (CR-06).
+//   A company deleted from the register -> INVALID with registration status DELETED,
+//   the date and the reason, so the overall status shows an issue (overall-status.js).
 //   Unknown FN or no unambiguous match -> NOT_FOUND with the reason.
 // - Service down, token rejected, HTTP 429 or an answer we do not understand -> UNAVAILABLE
 //   (the adapter throws and runChecks turns that into UNAVAILABLE).
@@ -197,9 +200,26 @@ export function parseExtract(xml) {
   }
 
   // CR-06 data age: when the register was asked, for which day, and the last entry it made.
-  const entryDates = elements(response.inner, 'VOLLZUGSDATUM').map((d) => d.inner.trim()).filter(Boolean).sort();
+  const entries = elements(response.inner, 'VOLLZ');
+  const entryDates = entries.map(({ inner }) => text(inner, 'VOLLZUGSDATUM')).filter(Boolean).sort();
+
+  // Registration status. A deleted company stays in the register, but its data blocks
+  // carry MIT_FIRMA_GELOESCHT_DURCH_VNR="025" ("deleted with the company by entry 025").
+  // Entry 025 (VOLLZ) has the date and the application text, e.g. "Antrag auf Löschung ...".
+  // Seen in a live answer (FN 175144s, deleted 2019-12-05); an active company has no such mark.
+  const deletedBy = /(?:^|\s)(?:[\w.-]+:)?MIT_FIRMA_GELOESCHT_DURCH_VNR="([^"]*)"/.exec(company.inner)?.[1];
+  let registration = { status: 'REGISTERED' };
+  if (deletedBy) {
+    const entry = entries.find(({ inner }) => text(inner, 'VNR') === deletedBy.trim())?.inner ?? '';
+    registration = {
+      status: 'DELETED',
+      deletedOn: text(entry, 'VOLLZUGSDATUM'),
+      reason: joined(entry, 'ANTRAGSTEXT'),
+    };
+  }
 
   return {
+    registration,
     fn: normaliseFn(attr(response.attrs, 'FNR')),
     name: nameBlock ? joined(nameBlock, 'BEZEICHNUNG') : null,
     address: address(block('FI_DKZ03')),
@@ -308,9 +328,14 @@ export function createFirmenbuchAdapter(env, { fetch = globalThis.fetch, now = (
       const company = parseExtract(answer.xml);
       if (!company) return { state: 'NOT_FOUND', details: { fn, reason: `FN ${fn} is not in the Firmenbuch` } };
 
+      // A company that is still in the register but deleted is an issue for the partner check.
+      const deleted = company.registration.status === 'DELETED';
       return {
-        state: 'VALID',
+        state: deleted ? 'INVALID' : 'VALID',
         details: {
+          ...(deleted && {
+            reason: `Company was deleted from the Firmenbuch${company.registration.deletedOn ? ` on ${company.registration.deletedOn}` : ''}`,
+          }),
           ...company,
           fn: company.fn ?? fn,
           foundBy: searchedName ? 'NAME' : 'FN',
